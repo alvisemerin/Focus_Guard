@@ -29,7 +29,7 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 DEFAULT_INCIDENTS_DIR = BASE_DIR / "incidents"
 
 APP_NAME = "FocusGuard"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 AUTHOR = "Alvis Emerin Jobi"
 COPYRIGHT_YEAR = 2026
 COPYRIGHT_NOTICE = f"Copyright (c) {COPYRIGHT_YEAR} {AUTHOR}"

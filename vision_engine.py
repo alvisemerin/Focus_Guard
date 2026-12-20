@@ -11,17 +11,25 @@ Pipeline per frame:
 
 Head-pose sign convention: pitch is POSITIVE when the head tilts DOWN.
 mediapipe is imported lazily so the pure-math helpers can be unit-tested without it.
+
+MediaPipe compatibility: older releases (<= 0.10.21) ship the legacy `mp.solutions` API, newer ones removed it and
+only offer the "Tasks" API (FaceLandmarker / PoseLandmarker, which need small .task model files). `VisionEngine`
+auto-detects which one is installed and uses the matching backend, so FocusGuard works with either.
 """
 from __future__ import annotations
 
 import logging
 import math
 import time
+import urllib.request
 from dataclasses import dataclass
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
+
+from config import BASE_DIR, DATA_DIR
 
 log = logging.getLogger("focusguard.vision")
 
@@ -140,44 +148,199 @@ def compute_metrics(raw: RawFrame, profile) -> Metrics:
     return m
 
 
-class VisionEngine:
-    def __init__(self, use_pose: bool = True, refine_landmarks: bool = True):
-        import mediapipe as mp  # lazy import (heavy, and absent in unit tests)
-        self._mp = mp
-        self.face = mp.solutions.face_mesh.FaceMesh(
+# ====================================================================== model files (Tasks API only)
+MODEL_URLS = {
+    "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/"
+                            "float16/1/face_landmarker.task",
+    "pose_landmarker_lite.task": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+                                 "pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+}
+MODEL_DIRS = [DATA_DIR / "models", BASE_DIR / "models"]     # put the .task files in either folder by hand if offline
+
+
+class ModelUnavailable(RuntimeError):
+    """A required AI model file is missing and could not be downloaded."""
+
+
+def ensure_model(name: str, notify: Optional[Callable[[str], None]] = None, timeout: float = 60.0) -> Path:
+    """Return the path of a MediaPipe .task model, downloading it once into data/models if needed."""
+    for d in MODEL_DIRS:
+        f = d / name
+        if f.is_file() and f.stat().st_size > 100_000:
+            return f
+    dest = MODEL_DIRS[0] / name
+    url = MODEL_URLS[name]
+    if notify:
+        notify(f"Downloading AI model {name} (one time only)...")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".part")
+        with urllib.request.urlopen(url, timeout=timeout) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if tmp.stat().st_size < 100_000:
+            raise OSError("downloaded file is too small")
+        tmp.replace(dest)
+        return dest
+    except Exception as exc:
+        raise ModelUnavailable(
+            f"The AI model '{name}' is missing and could not be downloaded ({exc}).\n"
+            f"Connect to the internet and start FocusGuard again, or download it manually from\n  {url}\n"
+            f"and save it as:\n  {dest}") from exc
+
+
+# ====================================================================== MediaPipe backends
+# Both backends return NORMALISED coordinates (0..1), so VisionEngine does not care which one is in use.
+class _LegacyBackend:
+    """mp.solutions FaceMesh + Pose (mediapipe <= 0.10.21). Models are bundled in the wheel (pose downloads once)."""
+    name = "MediaPipe solutions API"
+
+    def __init__(self, mp, use_pose: bool, refine_landmarks: bool, notify=None):
+        self.face_model = mp.solutions.face_mesh.FaceMesh(
             static_image_mode=False, max_num_faces=1, refine_landmarks=refine_landmarks,
             min_detection_confidence=0.5, min_tracking_confidence=0.5)
-        self.pose = None
+        self.pose_model = None
         if use_pose:
             try:   # MediaPipe fetches the pose model once on first use; stay usable if that fails
-                self.pose = mp.solutions.pose.Pose(
+                self.pose_model = mp.solutions.pose.Pose(
                     static_image_mode=False, model_complexity=0, smooth_landmarks=True,
                     min_detection_confidence=0.5, min_tracking_confidence=0.5)
             except Exception as exc:
                 log.warning("Pose model unavailable (%s): shoulder/neck tracking disabled, "
                             "head-angle detection still works. Connect once to the internet and restart.", exc)
         self.contour_edges = np.array(sorted(mp.solutions.face_mesh.FACEMESH_CONTOURS), dtype=np.int32)
+
+    def face(self, rgb: np.ndarray, ts: float) -> Optional[np.ndarray]:
+        res = self.face_model.process(rgb)
+        if not res.multi_face_landmarks:
+            return None
+        return np.array([(p.x, p.y) for p in res.multi_face_landmarks[0].landmark], dtype=np.float32)
+
+    def pose(self, rgb: np.ndarray, ts: float) -> Optional[np.ndarray]:
+        if self.pose_model is None:
+            return None
+        res = self.pose_model.process(rgb)
+        if not res.pose_landmarks:
+            return None
+        return np.array([(p.x, p.y, p.visibility) for p in res.pose_landmarks.landmark], dtype=np.float32)
+
+    def close(self) -> None:
+        self.face_model.close()
+        if self.pose_model is not None:
+            self.pose_model.close()
+
+
+class _TasksBackend:
+    """mp.tasks FaceLandmarker + PoseLandmarker (mediapipe >= 0.10.22, where mp.solutions no longer exists)."""
+    name = "MediaPipe Tasks API"
+
+    def __init__(self, mp, use_pose: bool, refine_landmarks: bool, notify=None):
+        from mediapipe.tasks.python import BaseOptions, vision
+        self._mp = mp
+        self._face_ms = -1
+        self._pose_ms = -1
+        face_path = ensure_model("face_landmarker.task", notify)          # required: raises ModelUnavailable
+        self.face_model = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(face_path)),
+            running_mode=vision.RunningMode.VIDEO, num_faces=1,
+            min_face_detection_confidence=0.5, min_face_presence_confidence=0.5, min_tracking_confidence=0.5))
+        self.pose_model = None
+        if use_pose:
+            try:
+                pose_path = ensure_model("pose_landmarker_lite.task", notify)
+                self.pose_model = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=str(pose_path)),
+                    running_mode=vision.RunningMode.VIDEO, num_poses=1,
+                    min_pose_detection_confidence=0.5, min_pose_presence_confidence=0.5,
+                    min_tracking_confidence=0.5))
+            except Exception as exc:
+                log.warning("Pose model unavailable (%s): shoulder/neck tracking disabled, "
+                            "head-angle detection still works.", exc)
+        self.contour_edges = self._load_contours(vision)
+
+    @staticmethod
+    def _load_contours(vision) -> np.ndarray:
+        try:
+            conns = vision.FaceLandmarksConnections.FACE_LANDMARKS_CONTOURS
+            return np.array([(c.start, c.end) for c in conns], dtype=np.int32)
+        except Exception:
+            log.warning("Face contour table not available in this MediaPipe version: drawing eyes only")
+            return np.zeros((0, 2), dtype=np.int32)
+
+    def _image(self, rgb: np.ndarray):
+        return self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+
+    @staticmethod
+    def _next_ms(ts: float, last: int) -> int:
+        """VIDEO mode needs strictly increasing millisecond timestamps (per landmarker)."""
+        return max(int(ts * 1000.0), last + 1)
+
+    def face(self, rgb: np.ndarray, ts: float) -> Optional[np.ndarray]:
+        self._face_ms = self._next_ms(ts, self._face_ms)
+        res = self.face_model.detect_for_video(self._image(rgb), self._face_ms)
+        if not res.face_landmarks:
+            return None
+        return np.array([(p.x, p.y) for p in res.face_landmarks[0]], dtype=np.float32)
+
+    def pose(self, rgb: np.ndarray, ts: float) -> Optional[np.ndarray]:
+        if self.pose_model is None:
+            return None
+        self._pose_ms = self._next_ms(ts, self._pose_ms)
+        res = self.pose_model.detect_for_video(self._image(rgb), self._pose_ms)
+        if not res.pose_landmarks:
+            return None
+        return np.array([(p.x, p.y, p.visibility if p.visibility is not None else 0.0)
+                         for p in res.pose_landmarks[0]], dtype=np.float32)
+
+    def close(self) -> None:
+        self.face_model.close()
+        if self.pose_model is not None:
+            self.pose_model.close()
+
+
+def create_backend(use_pose: bool = True, refine_landmarks: bool = True, notify=None):
+    """Pick the backend that matches the installed MediaPipe."""
+    import mediapipe as mp  # lazy import (heavy, and absent in unit tests)
+    solutions = getattr(mp, "solutions", None)
+    if solutions is not None and hasattr(solutions, "face_mesh"):
+        return _LegacyBackend(mp, use_pose, refine_landmarks, notify)
+    if hasattr(mp, "tasks"):
+        return _TasksBackend(mp, use_pose, refine_landmarks, notify)
+    raise RuntimeError(f"This MediaPipe version ({getattr(mp, '__version__', '?')}) has neither the solutions "
+                       "nor the tasks API. Reinstall with:  pip install \"mediapipe==0.10.21\" \"numpy<2\"")
+
+
+class VisionEngine:
+    def __init__(self, use_pose: bool = True, refine_landmarks: bool = True, notify=None, backend=None):
+        self.backend = backend or create_backend(use_pose, refine_landmarks, notify)
+        log.info("Vision backend: %s", self.backend.name)
+        self.contour_edges = self.backend.contour_edges
         self._rvec = None
         self._tvec = None
         self._ema = None  # smoothed (pitch, yaw, roll)
 
+    @property
+    def has_pose(self) -> bool:
+        return getattr(self.backend, "pose_model", True) is not None
+
     def close(self) -> None:
-        self.face.close()
-        if self.pose:
-            self.pose.close()
+        self.backend.close()
 
     # ------------------------------------------------------------------ processing
     def process(self, frame_bgr: np.ndarray, ts: Optional[float] = None) -> RawFrame:
         h, w = frame_bgr.shape[:2]
-        raw = RawFrame(ts=ts or time.time(), width=w, height=h)
+        ts = ts or time.time()
+        raw = RawFrame(ts=ts, width=w, height=h)
         raw.lighting = float(frame_bgr[::6, ::6].mean()) / 255.0
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         rgb.flags.writeable = False
 
-        res = self.face.process(rgb)
-        if res.multi_face_landmarks:
-            lm = res.multi_face_landmarks[0].landmark
-            pts = np.array([(p.x * w, p.y * h) for p in lm], dtype=np.float32)
+        face = self.backend.face(rgb, ts)
+        if face is not None:
+            pts = face * np.array([w, h], dtype=np.float32)
             raw.face_found, raw.face_px = True, pts
             raw.ear_left = eye_aspect_ratio(pts, LEFT_EYE_EAR)
             raw.ear_right = eye_aspect_ratio(pts, RIGHT_EYE_EAR)
@@ -190,20 +353,18 @@ class VisionEngine:
         else:
             self._rvec = self._tvec = None
 
-        if self.pose is not None:
-            pres = self.pose.process(rgb)
-            if pres.pose_landmarks:
-                arr = np.array([(p.x * w, p.y * h, p.visibility) for p in pres.pose_landmarks.landmark],
-                               dtype=np.float32)
-                raw.pose_px = arr
-                nose, ls, rs = arr[P_NOSE], arr[P_LSH], arr[P_RSH]
-                if nose[2] > 0.3 and ls[2] > 0.5 and rs[2] > 0.5:
-                    width = math.hypot(ls[0] - rs[0], ls[1] - rs[1])
-                    if width > 1.0:
-                        raw.pose_found = True
-                        raw.neck_ratio = float(((ls[1] + rs[1]) / 2.0 - nose[1]) / width)
-                        a, b = sorted((ls, rs), key=lambda p: p[0])
-                        raw.shoulder_tilt = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+        pose = self.backend.pose(rgb, ts)
+        if pose is not None:
+            arr = pose * np.array([w, h, 1.0], dtype=np.float32)
+            raw.pose_px = arr
+            nose, ls, rs = arr[P_NOSE], arr[P_LSH], arr[P_RSH]
+            if nose[2] > 0.3 and ls[2] > 0.5 and rs[2] > 0.5:
+                width = math.hypot(ls[0] - rs[0], ls[1] - rs[1])
+                if width > 1.0:
+                    raw.pose_found = True
+                    raw.neck_ratio = float(((ls[1] + rs[1]) / 2.0 - nose[1]) / width)
+                    a, b = sorted((ls, rs), key=lambda p: p[0])
+                    raw.shoulder_tilt = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
         return raw
 
     def _head_pose(self, pts: np.ndarray, w: int, h: int):
@@ -247,18 +408,23 @@ class VisionEngine:
 
         if raw.face_found and raw.face_px is not None:
             pts = T(raw.face_px)
-            if show_mesh:
+            if show_mesh and len(self.contour_edges):
                 segs = pts[self.contour_edges].astype(np.int32)
                 cv2.polylines(img, list(segs), False, GREEN, 1, cv2.LINE_AA)
             (x0, y0), (x1, y1) = pts.min(0), pts.max(0)
             pad = 0.06 * (x1 - x0)
             cv2.rectangle(img, (int(x0 - pad), int(y0 - pad)), (int(x1 + pad), int(y1 + pad)), GREEN, 2)
             cv2.putText(img, "FACE", (int(x0 - pad), int(y0 - pad) - 6), FONT, 0.5, GREEN, 1, cv2.LINE_AA)
+            face_cx = (x0 + x1) / 2.0
             for contour, val in ((LEFT_EYE_CONTOUR, m.open_left), (RIGHT_EYE_CONTOUR, m.open_right)):
                 c = pts[contour].astype(np.int32)
                 cv2.polylines(img, [c], True, GREEN, 2, cv2.LINE_AA)
                 cx, cy = c.mean(axis=0).astype(int)
-                cv2.putText(img, f"{val:.0f}%", (int(cx) - 18, int(cy) - 14), FONT, 0.5, GREEN, 1, cv2.LINE_AA)
+                label = f"{val:.0f}%"
+                (tw, _), _ = cv2.getTextSize(label, FONT, 0.5, 1)
+                # put each label on the OUTER side of its eye so the two never overlap on small faces
+                tx = int(c[:, 0].min()) - tw - 6 if cx < face_cx else int(c[:, 0].max()) + 6
+                cv2.putText(img, label, (tx, int(cy) - 8), FONT, 0.5, GREEN, 1, cv2.LINE_AA)
 
         if show_pose and raw.pose_px is not None:
             xy, vis = T(raw.pose_px[:, :2]), raw.pose_px[:, 2]

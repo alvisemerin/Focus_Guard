@@ -144,7 +144,7 @@ class InferenceWorker(QThread):
     def run(self) -> None:
         sid = None
         try:
-            self._engine = VisionEngine(use_pose=True)
+            self._engine = VisionEngine(use_pose=True, notify=self.info_message.emit)
             try:
                 import mss
                 self._sct = mss.mss()                     # created in THIS thread (mss is thread-bound)

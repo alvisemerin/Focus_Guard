@@ -69,6 +69,9 @@ Fedora `sudo dnf install python3.12`; Arch use `uv`/pyenv/conda; Windows/macOS u
 | Problem | Fix |
 |---|---|
 | `No matching distribution found for mediapipe` / `numpy` builds from source | Your Python is 3.13+. Use `./install.sh` / `install.bat`, or Conda option B above |
+| **No camera preview, window says "Monitoring stopped", log shows `module 'mediapipe' has no attribute 'solutions'`** | You installed a newer MediaPipe (0.10.22+) that removed the old API. v1.1.1 handles this automatically (it downloads two small model files into `data/models` on first start). For the fully offline setup: `pip install --force-reinstall "mediapipe==0.10.21" "numpy<2"` |
+| "The AI model ... could not be downloaded" | Connect to the internet once and start again, or download the file from the URL shown in the message and save it into `data/models/` |
+| `import cv2` crashes / Qt window will not open after installing OpenCV | Several OpenCV packages overwrite each other. `pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python opencv-contrib-python-headless` then `pip install opencv-contrib-python`. `python main.py --check` tells you if this is the case |
 | `ModuleNotFoundError: No module named 'PySide6'` | Packages are not installed in the Python you are running. Use `./run.sh` / `run.bat` (they use `.venv`) |
 | `qt.qpa.plugin: Could not load the Qt platform plugin "xcb"` | Install `libxcb-cursor0` and the xcb libraries above, then run again. Wayland-only: `QT_QPA_PLATFORM=xcb ./run.sh` |
 | Camera does not open | Close other apps using the camera, try **Camera index** 1 in Settings, check the permissions above, run `--check` |

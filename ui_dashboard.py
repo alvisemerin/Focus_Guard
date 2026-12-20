@@ -129,6 +129,7 @@ class MainWindow(QMainWindow):
         self.ctrl, self.s, self.memory = ctrl, settings, memory
         self._really_quit = False
         self._calibrating = False
+        self._got_frame = False
         self._status = "STOPPED"
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION} - by {AUTHOR}")
         self.setWindowIcon(make_icon())
@@ -156,9 +157,9 @@ class MainWindow(QMainWindow):
         ctrl.calibration_finished.connect(self.on_calibration_finished)
         ctrl.monitoring_changed.connect(self.on_monitoring_changed)
         ctrl.profile_updated.connect(lambda _p: self.update_learned_label())
-        ctrl.info_message.connect(lambda m: self.statusBar().showMessage(m, 8000))
+        ctrl.info_message.connect(self.on_info)
         ctrl.camera_status.connect(self.on_camera_status)
-        ctrl.error.connect(lambda m: QMessageBox.critical(self, APP_NAME, f"Monitoring stopped:\n{m}"))
+        ctrl.error.connect(self.on_error)
 
         self.res_timer = QTimer(self, interval=1000, timeout=lambda: self.res_label.setText(self.resmon.text()))
         self.res_timer.start()
@@ -249,6 +250,7 @@ class MainWindow(QMainWindow):
         self.tray.setIcon(make_icon(color))
 
     def on_frame(self, img: QImage, t: dict) -> None:
+        self._got_frame = True
         self.preview.setPixmap(QPixmap.fromImage(img).scaled(
             self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         if t["status"] != self._status:
@@ -291,6 +293,11 @@ class MainWindow(QMainWindow):
             self.ctrl.start()
 
     def on_monitoring_changed(self, running: bool) -> None:
+        self._got_frame = False
+        if running:
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("Starting the camera and the AI engine...\n"
+                                 "(the very first start can take a few seconds)")
         self.btn_start.setText("Stop Monitoring" if running else "Start Monitoring")
         self.btn_start.setObjectName("danger" if running else "primary")
         self.btn_start.setStyleSheet("")
@@ -325,8 +332,24 @@ class MainWindow(QMainWindow):
         self.update_learned_label()
 
     def on_camera_status(self, ok: bool, err: str) -> None:
-        if not ok and err:
-            self.statusBar().showMessage(err, 3000)
+        if ok or not err:
+            return
+        self.statusBar().showMessage(err, 5000)
+        self.preview.setPixmap(QPixmap())       # never leave a frozen last frame on screen
+        self.preview.setText(f"{err}\n\nCheck that:\n"
+                             "- no other app (Zoom, Teams, browser) is using the camera\n"
+                             "- camera access is allowed for this app in your system privacy settings\n"
+                             "- the Camera index in Settings is right (0 = first camera)")
+
+    def on_info(self, msg: str) -> None:
+        self.statusBar().showMessage(msg, 8000)
+        if self.ctrl.running and not self._got_frame:      # e.g. first-run model download
+            self.preview.setText(msg)
+
+    def on_error(self, msg: str) -> None:
+        self.preview.setPixmap(QPixmap())
+        self.preview.setText("Monitoring could not start. See the message box.")
+        QMessageBox.critical(self, APP_NAME, f"Monitoring stopped:\n\n{msg}")
 
     def on_notification(self, title: str, text: str) -> None:
         if self.tray.isVisible():

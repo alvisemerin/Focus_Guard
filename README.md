@@ -176,6 +176,7 @@ low-light warning | single-instance protection | installation self-check (`--che
 | Problem | Fix |
 |---|---|
 | `No matching distribution found for mediapipe` | Use `./install.sh` / `install.bat` (they use Python 3.12) |
+| Empty preview / "Monitoring stopped" / `mediapipe has no attribute solutions` | Newer MediaPipe detected: v1.1.1 supports it (one-time model download), or install the pinned version: `pip install "mediapipe==0.10.21" "numpy<2"`. Run `./run.sh --check` to see which one you have |
 | `ModuleNotFoundError` | Start with `./run.sh` or `run.bat`, not plain `python main.py` |
 | Camera not found | Close other apps using it, try **Camera index** 1, check permissions, run `--check` |
 | Qt "xcb" plugin error on Linux | Re-run `./install.sh`; Wayland-only systems: `QT_QPA_PLATFORM=xcb ./run.sh` |
@@ -186,7 +187,7 @@ low-light warning | single-instance protection | installation self-check (`--che
 More in **[INSTALL.md](INSTALL.md)**. FocusGuard is a productivity aid, not a medical or safety device; do not rely on it when drowsiness is dangerous (for example while driving).
 
 ## 10. Privacy, license, contributing
-* **Privacy:** the app has no cloud features. Video, screenshots, memory and recordings stay on your computer. (The only network use is the installer, and MediaPipe's one-time download of its pose model.)
+* **Privacy:** the app has no cloud features. Video, screenshots, memory and recordings stay on your computer. (The only network use is the installer, and MediaPipe's one-time download of its small pose/face model files.)
 * **License:** [MIT](LICENSE), Copyright (c) 2026 **Alvis Emerin Jobi**. You may use, modify and share it, including commercially, if you keep the copyright notice and license text. Third-party libraries keep their own licenses: see [NOTICE.md](NOTICE.md). The interface uses PySide6 (LGPL) so the project can stay MIT.
 * **Contributing:** pull requests are welcome. Contributors keep their copyright and agree to release their changes under the same MIT license. Run the tests with `.venv/bin/python -m pytest -q tests` (install pytest first: `uv pip install --python .venv/bin/python pytest`).
 
